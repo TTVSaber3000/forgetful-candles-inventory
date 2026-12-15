@@ -1,61 +1,401 @@
-const express = require('express');
-const { Pool } = require('pg');
-const QRCode = require('qrcode');
-const crypto = require('crypto');
+
+const express = require("express");
+const { Pool } = require("pg");
+const QRCode = require("qrcode");
+const crypto = require("crypto");
+const path = require("path");
 
 const app = express();
-app.use(express.json({limit:'2mb'}));
-app.use(express.static('public'));
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_URL ? { rejectUnauthorized:false } : false });
-const categories = ['Candles','Wax Melts','Room Sprays','Goat Milk Soap','Beeswax Soap','Lotion Bars','Car Diffusers','Cologne','3D Prints','Other Products'];
+const PORT = process.env.PORT || 3000;
+const APP_USER = process.env.APP_USER || "forgetful";
+const APP_PASSWORD = process.env.APP_PASSWORD;
+const DATABASE_URL = process.env.DATABASE_URL;
 
-async function init(){
- await pool.query(`CREATE TABLE IF NOT EXISTS products (
-  id TEXT PRIMARY KEY, sku TEXT UNIQUE NOT NULL, barcode TEXT UNIQUE, name TEXT NOT NULL,
-  category TEXT NOT NULL, scent TEXT DEFAULT '', quantity INTEGER NOT NULL DEFAULT 0 CHECK(quantity>=0),
-  low_stock_threshold INTEGER NOT NULL DEFAULT 5 CHECK(low_stock_threshold>=0),
-  unit_cost NUMERIC(12,2) NOT NULL DEFAULT 0, retail_price NUMERIC(12,2) NOT NULL DEFAULT 0,
-  notes TEXT DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
- )`);
- await pool.query(`CREATE TABLE IF NOT EXISTS stock_movements (
-  id BIGSERIAL PRIMARY KEY, product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
-  change_qty INTEGER NOT NULL, reason TEXT NOT NULL, note TEXT DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
- )`);
+if (!APP_PASSWORD || APP_PASSWORD.length < 14) {
+  throw new Error("APP_PASSWORD must be at least 14 characters.");
 }
-const asyncRoute = fn => (req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
-app.get('/api/health', asyncRoute(async(req,res)=>{await pool.query('SELECT 1');res.json({ok:true})}));
-app.get('/api/categories',(req,res)=>res.json(categories));
-app.get('/api/products',asyncRoute(async(req,res)=>{
- const q=(req.query.q||'').trim(); const cat=(req.query.category||'').trim();
- const r=await pool.query(`SELECT * FROM products WHERE ($1='' OR name ILIKE '%'||$1||'%' OR sku ILIKE '%'||$1||'%' OR COALESCE(barcode,'') ILIKE '%'||$1||'%' OR scent ILIKE '%'||$1||'%') AND ($2='' OR category=$2) ORDER BY name`,[q,cat]); res.json(r.rows);
-}));
-app.get('/api/dashboard',asyncRoute(async(req,res)=>{
- const r=await pool.query(`SELECT COUNT(*)::int products,COALESCE(SUM(quantity),0)::int units,COUNT(*) FILTER(WHERE quantity<=low_stock_threshold)::int low_stock,COALESCE(SUM(quantity*unit_cost),0)::numeric inventory_cost,COALESCE(SUM(quantity*retail_price),0)::numeric retail_value FROM products`);res.json(r.rows[0]);
-}));
-app.post('/api/products',asyncRoute(async(req,res)=>{
- let {sku,barcode,name,category,scent='',quantity=0,low_stock_threshold=5,unit_cost=0,retail_price=0,notes=''}=req.body;
- if(!name||!category)return res.status(400).json({error:'Product name and category are required.'});
- if(!Number.isInteger(Number(quantity))||Number(quantity)<0)return res.status(400).json({error:'Quantity must be a non-negative whole number.'});
- sku=(sku||('FC-'+crypto.randomBytes(4).toString('hex').toUpperCase())).trim(); const id=crypto.randomUUID();
- const r=await pool.query(`INSERT INTO products(id,sku,barcode,name,category,scent,quantity,low_stock_threshold,unit_cost,retail_price,notes) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,[id,sku,barcode||null,name.trim(),category,scent,Number(quantity),Number(low_stock_threshold),Number(unit_cost),Number(retail_price),notes]);
- if(Number(quantity)>0)await pool.query(`INSERT INTO stock_movements(product_id,change_qty,reason,note) VALUES($1,$2,'Initial stock','Product created')`,[id,Number(quantity)]);
- res.status(201).json(r.rows[0]);
-}));
-app.patch('/api/products/:id',asyncRoute(async(req,res)=>{
- const fields=['sku','barcode','name','category','scent','low_stock_threshold','unit_cost','retail_price','notes'];
- const sets=[],vals=[]; for(const f of fields) if(req.body[f]!==undefined){vals.push(req.body[f]===''&&f==='barcode'?null:req.body[f]);sets.push(`${f}=$${vals.length}`)}
- if(!sets.length)return res.status(400).json({error:'No editable fields provided.'}); vals.push(req.params.id);
- const r=await pool.query(`UPDATE products SET ${sets.join(',')},updated_at=NOW() WHERE id=$${vals.length} RETURNING *`,vals); if(!r.rowCount)return res.status(404).json({error:'Product not found.'}); res.json(r.rows[0]);
-}));
-app.post('/api/products/:id/adjust',asyncRoute(async(req,res)=>{
- const delta=Number(req.body.change_qty), reason=String(req.body.reason||'Manual adjustment').slice(0,100),note=String(req.body.note||'').slice(0,500);
- if(!Number.isInteger(delta)||delta===0)return res.status(400).json({error:'Enter a non-zero whole-number stock adjustment.'});
- const c=await pool.connect();try{await c.query('BEGIN');const p=await c.query('SELECT * FROM products WHERE id=$1 FOR UPDATE',[req.params.id]);if(!p.rowCount){await c.query('ROLLBACK');return res.status(404).json({error:'Product not found.'})}const next=p.rows[0].quantity+delta;if(next<0){await c.query('ROLLBACK');return res.status(400).json({error:'Adjustment would make stock negative.'})}const r=await c.query('UPDATE products SET quantity=$1,updated_at=NOW() WHERE id=$2 RETURNING *',[next,req.params.id]);await c.query('INSERT INTO stock_movements(product_id,change_qty,reason,note) VALUES($1,$2,$3,$4)',[req.params.id,delta,reason,note]);await c.query('COMMIT');res.json(r.rows[0])}catch(e){await c.query('ROLLBACK');throw e}finally{c.release()}
-}));
-app.delete('/api/products/:id',asyncRoute(async(req,res)=>{const r=await pool.query('DELETE FROM products WHERE id=$1 RETURNING id',[req.params.id]);if(!r.rowCount)return res.status(404).json({error:'Product not found.'});res.json({ok:true})}));
-app.get('/api/products/:id/history',asyncRoute(async(req,res)=>{const r=await pool.query('SELECT * FROM stock_movements WHERE product_id=$1 ORDER BY created_at DESC LIMIT 100',[req.params.id]);res.json(r.rows)}));
-app.get('/api/products/:id/qr',asyncRoute(async(req,res)=>{const r=await pool.query('SELECT sku,name FROM products WHERE id=$1',[req.params.id]);if(!r.rowCount)return res.status(404).json({error:'Product not found.'});const url=await QRCode.toDataURL(`FCINV:${r.rows[0].sku}`);res.json({dataUrl:url,sku:r.rows[0].sku,name:r.rows[0].name})}));
-app.get('/api/export.csv',asyncRoute(async(req,res)=>{const r=await pool.query('SELECT sku,barcode,name,category,scent,quantity,low_stock_threshold,unit_cost,retail_price,notes FROM products ORDER BY category,name');const cols=Object.keys(r.rows[0]||{sku:'',barcode:'',name:'',category:'',scent:'',quantity:'',low_stock_threshold:'',unit_cost:'',retail_price:'',notes:''});const esc=v=>'"'+String(v??'').replace(/"/g,'""')+'"';res.setHeader('Content-Type','text/csv');res.setHeader('Content-Disposition','attachment; filename="forgetful-candles-inventory.csv"');res.send([cols.join(','),...r.rows.map(row=>cols.map(k=>esc(row[k])).join(','))].join('\r\n'))}));
-app.use((err,req,res,next)=>{console.error(err);if(err.code==='23505')return res.status(409).json({error:'That SKU or barcode is already assigned to another product.'});res.status(500).json({error:'Something went wrong. Please try again.'})});
-const port=process.env.PORT||3000;
-init().then(()=>app.listen(port,'0.0.0.0',()=>console.log(`Inventory app listening on ${port}`))).catch(e=>{console.error('Database initialization failed',e);process.exit(1)});
+if (!DATABASE_URL) throw new Error("DATABASE_URL is required.");
+
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl: process.env.NODE_ENV === "production"
+    ? { rejectUnauthorized: false } : undefined
+});
+
+app.use(express.json({ limit: "2mb" }));
+
+const categories = [
+  "Candles", "Wax Melts", "Room Sprays", "Goat Milk Soap",
+  "Beeswax Soap", "Lotion Bars", "Car Diffusers", "Cologne",
+  "3D Prints", "Other Products"
+];
+
+const locations = ["Home", "Storage"];
+
+app.use((req, res, next) => {
+  const header = req.headers.authorization || "";
+  const [scheme, encoded] = header.split(" ");
+
+  if (scheme !== "Basic" || !encoded) {
+    res.set("WWW-Authenticate", 'Basic realm="Forgetful Candles Inventory"');
+    return res.status(401).send("Login required");
+  }
+
+  const decoded = Buffer.from(encoded, "base64").toString("utf8");
+  const split = decoded.indexOf(":");
+  const user = decoded.slice(0, split);
+  const password = decoded.slice(split + 1);
+  const a = Buffer.from(password);
+  const b = Buffer.from(APP_PASSWORD);
+
+  const valid = a.length === b.length &&
+    crypto.timingSafeEqual(a, b);
+
+  if (split < 0 || user !== APP_USER || !valid) {
+    res.set("WWW-Authenticate", 'Basic realm="Forgetful Candles Inventory"');
+    return res.status(401).send("Invalid login");
+  }
+  next();
+});
+
+async function initializeDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS products (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'Other Products',
+      scent TEXT DEFAULT '',
+      sku TEXT UNIQUE,
+      barcode TEXT UNIQUE,
+      location TEXT NOT NULL DEFAULT 'Home',
+      quantity INTEGER NOT NULL DEFAULT 0 CHECK(quantity >= 0),
+      low_stock_threshold INTEGER NOT NULL DEFAULT 5,
+      unit_cost NUMERIC(12,2) NOT NULL DEFAULT 0,
+      retail_price NUMERIC(12,2) NOT NULL DEFAULT 0,
+      notes TEXT DEFAULT '',
+      created_at TIMESTAMPTZ DEFAULT NOW(),
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_movements (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      product_id UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      change_qty INTEGER NOT NULL,
+      old_qty INTEGER NOT NULL,
+      new_qty INTEGER NOT NULL,
+      reason TEXT DEFAULT '',
+      note TEXT DEFAULT '',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+}
+
+const txt = v => typeof v === "string" ? v.trim() : "";
+const num = (v, fallback = 0) =>
+  Number.isFinite(Number(v)) ? Number(v) : fallback;
+
+app.get("/api/categories", (req, res) => {
+  res.json(categories);
+});
+
+app.get("/api/dashboard", async (req, res, next) => {
+  try {
+    const r = await pool.query(`
+      SELECT COUNT(*)::int AS products,
+      COALESCE(SUM(quantity),0)::int AS units,
+      COUNT(*) FILTER (
+        WHERE quantity <= low_stock_threshold
+      )::int AS low_stock,
+      COALESCE(SUM(quantity * unit_cost),0)::numeric AS inventory_cost
+      FROM products
+    `);
+    res.json(r.rows[0]);
+  } catch (e) { next(e); }
+});
+
+app.get("/api/products", async (req, res, next) => {
+  try {
+    const q = "%" + txt(req.query.q) + "%";
+    const category = txt(req.query.category);
+
+    const r = await pool.query(`
+      SELECT * FROM products
+      WHERE (
+        name ILIKE $1 OR COALESCE(sku,'') ILIKE $1
+        OR COALESCE(barcode,'') ILIKE $1
+        OR COALESCE(scent,'') ILIKE $1 OR id::text ILIKE $1
+      )
+      AND ($2 = '' OR category = $2)
+      ORDER BY name
+    `, [q, category]);
+
+    res.json(r.rows);
+  } catch (e) { next(e); }
+});
+
+app.post("/api/products", async (req, res, next) => {
+  try {
+    const b = req.body;
+    const name = txt(b.name);
+
+    if (!name) return res.status(400).json({
+      error: "Product name is required."
+    });
+
+    const category = categories.includes(txt(b.category))
+      ? txt(b.category) : "Other Products";
+
+    const location = locations.includes(txt(b.location))
+      ? txt(b.location) : "Home";
+
+    const quantity = num(b.quantity);
+    if (!Number.isInteger(quantity) || quantity < 0) {
+      return res.status(400).json({
+        error: "Quantity must be a non-negative whole number."
+      });
+    }
+
+    const sku = txt(b.sku) ||
+      "FC-" + crypto.randomBytes(4).toString("hex").toUpperCase();
+
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      const r = await client.query(`
+        INSERT INTO products
+        (name,category,scent,sku,barcode,location,quantity,
+         low_stock_threshold,unit_cost,retail_price,notes)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        RETURNING *
+      `, [
+        name, category, txt(b.scent), sku, txt(b.barcode) || null,
+        location, quantity,
+        Math.max(0, Math.floor(num(b.low_stock_threshold, 5))),
+        Math.max(0, num(b.unit_cost)),
+        Math.max(0, num(b.retail_price)),
+        txt(b.notes)
+      ]);
+
+      if (quantity > 0) {
+        await client.query(`
+          INSERT INTO stock_movements
+          (product_id,change_qty,old_qty,new_qty,reason,note)
+          VALUES ($1,$2,0,$2,'Initial stock','Product created')
+        `, [r.rows[0].id, quantity]);
+      }
+
+      await client.query("COMMIT");
+      res.status(201).json(r.rows[0]);
+    } catch (e) {
+      await client.query("ROLLBACK");
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (e) { next(e); }
+});
+
+app.patch("/api/products/:id", async (req, res, next) => {
+  try {
+    const b = req.body;
+    const name = txt(b.name);
+
+    if (!name) return res.status(400).json({
+      error: "Product name is required."
+    });
+
+    const category = categories.includes(txt(b.category))
+      ? txt(b.category) : "Other Products";
+
+    const location = locations.includes(txt(b.location))
+      ? txt(b.location) : "Home";
+
+    const r = await pool.query(`
+      UPDATE products SET
+      name=$1, category=$2, scent=$3, sku=$4, barcode=$5,
+      location=$6, low_stock_threshold=$7, unit_cost=$8,
+      retail_price=$9, notes=$10, updated_at=NOW()
+      WHERE id=$11 RETURNING *
+    `, [
+      name, category, txt(b.scent), txt(b.sku) || null,
+      txt(b.barcode) || null, location,
+      Math.max(0, Math.floor(num(b.low_stock_threshold, 5))),
+      Math.max(0, num(b.unit_cost)),
+      Math.max(0, num(b.retail_price)),
+      txt(b.notes), req.params.id
+    ]);
+
+    if (!r.rowCount) return res.status(404).json({
+      error: "Product not found."
+    });
+
+    res.json(r.rows[0]);
+  } catch (e) { next(e); }
+});
+
+app.post("/api/products/:id/adjust", async (req, res, next) => {
+  const client = await pool.connect();
+
+  try {
+    const change = num(req.body.change_qty);
+
+    if (!Number.isInteger(change) || change === 0) {
+      return res.status(400).json({
+        error: "Enter a non-zero whole-number adjustment."
+      });
+    }
+
+    await client.query("BEGIN");
+
+    const found = await client.query(
+      "SELECT * FROM products WHERE id=$1 FOR UPDATE",
+      [req.params.id]
+    );
+
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Product not found." });
+    }
+
+    const oldQty = found.rows[0].quantity;
+    const newQty = oldQty + change;
+
+    if (newQty < 0) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({
+        error: "Stock cannot be less than zero."
+      });
+    }
+
+    const updated = await client.query(
+      "UPDATE products SET quantity=$1,updated_at=NOW() WHERE id=$2 RETURNING *",
+      [newQty, req.params.id]
+    );
+
+    await client.query(`
+      INSERT INTO stock_movements
+      (product_id,change_qty,old_qty,new_qty,reason,note)
+      VALUES ($1,$2,$3,$4,$5,$6)
+    `, [
+      req.params.id, change, oldQty, newQty,
+      txt(req.body.reason) || "Manual adjustment",
+      txt(req.body.note)
+    ]);
+
+    await client.query("COMMIT");
+    res.json(updated.rows[0]);
+  } catch (e) {
+    await client.query("ROLLBACK");
+    next(e);
+  } finally {
+    client.release();
+  }
+});
+
+app.delete("/api/products/:id", async (req, res, next) => {
+  try {
+    const r = await pool.query(
+      "DELETE FROM products WHERE id=$1 RETURNING id",
+      [req.params.id]
+    );
+
+    if (!r.rowCount) return res.status(404).json({
+      error: "Product not found."
+    });
+
+    res.json({ success: true });
+  } catch (e) { next(e); }
+});
+
+app.get("/api/products/:id/history", async (req, res, next) => {
+  try {
+    const r = await pool.query(`
+      SELECT * FROM stock_movements
+      WHERE product_id=$1 ORDER BY created_at DESC
+    `, [req.params.id]);
+
+    res.json(r.rows);
+  } catch (e) { next(e); }
+});
+
+app.get("/api/products/:id/qr", async (req, res, next) => {
+  try {
+    const r = await pool.query(
+      "SELECT id,name,sku FROM products WHERE id=$1",
+      [req.params.id]
+    );
+
+    if (!r.rowCount) return res.status(404).json({
+      error: "Product not found."
+    });
+
+    const p = r.rows[0];
+    const dataUrl = await QRCode.toDataURL("FCINV:" + p.id);
+
+    res.json({ name: p.name, sku: p.sku, dataUrl });
+  } catch (e) { next(e); }
+});
+
+app.get("/api/export.csv", async (req, res, next) => {
+  try {
+    const r = await pool.query(`
+      SELECT name,category,scent,sku,barcode,location,quantity,
+      low_stock_threshold,unit_cost,retail_price,notes
+      FROM products ORDER BY name
+    `);
+
+    const cols = Object.keys(r.rows[0] || {
+      name:"",category:"",scent:"",sku:"",barcode:"",
+      location:"",quantity:"",low_stock_threshold:"",
+      unit_cost:"",retail_price:"",notes:""
+    });
+
+    const escapeCsv = v =>
+      '"' + String(v ?? "").replace(/"/g, '""') + '"';
+
+    const csv = [
+      cols.join(","),
+      ...r.rows.map(row =>
+        cols.map(k => escapeCsv(row[k])).join(",")
+      )
+    ].join("\r\n");
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      'attachment; filename="forgetful-candles-inventory.csv"'
+    );
+    res.send("\uFEFF" + csv);
+  } catch (e) { next(e); }
+});
+
+app.use(express.static(__dirname));
+
+app.get("*", (req, res) => {
+  res.sendFile(path.join(__dirname, "index.html"));
+});
+
+app.use((err, req, res, next) => {
+  console.error(err);
+
+  if (err.code === "23505") {
+    return res.status(409).json({
+      error: "That SKU or barcode is already assigned."
+    });
+  }
+
+  res.status(500).json({
+    error: "Something went wrong. Please try again."
+  });
+});
+
+initializeDatabase().then(() => {
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log("Forgetful Candles Inventory running on port " + PORT);
+  });
+}).catch(err => {
+  console.error("Database initialization failed:", err);
+  process.exit(1);
+});
