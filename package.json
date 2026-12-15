@@ -1,0 +1,10 @@
+{
+  "name": "forgetful-candles-inventory",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Mobile-first inventory manager for Forgetful Candles",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "express": "^4.21.2", "pg": "^8.13.1", "qrcode": "^1.5.4" },
+  "engines": { "node": ">=20" }
+}
